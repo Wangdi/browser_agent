@@ -1,5 +1,4 @@
 import { AgentLoop } from './agent/loop';
-import { globalToolRegistry } from './tools/registry';
 import { registerBuiltInTools } from './tools/built-in';
 import {
   MessageType,

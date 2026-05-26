@@ -10,7 +10,6 @@ export class AgentLoop {
   private executor: ToolExecutor;
   private callbacks: AgentCallbacks = {};
   private messages: Message[] = [];
-  private conversationId: string | null = null;
   private abortController: AbortController | null = null;
 
   constructor(llmConfig: { provider: 'openai' | 'anthropic' | 'google'; apiKey: string; model: string }) {
@@ -21,6 +20,12 @@ export class AgentLoop {
   getState(): AgentState {
     return this.state;
   }
+
+  getConversationId(): string | null {
+    return this.currentConversationId;
+  }
+
+  private currentConversationId: string | null = null;
 
   onMessage(callback: (message: Message) => void): void {
     this.callbacks.onMessage = callback;
@@ -40,7 +45,7 @@ export class AgentLoop {
   }
 
   async start(userInput: string, conversationId?: string): Promise<LoopResult> {
-    this.conversationId = conversationId || this.generateConversationId();
+    this.currentConversationId = conversationId || this.generateConversationId();
     this.abortController = new AbortController();
 
     // Add user message

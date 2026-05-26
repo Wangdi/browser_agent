@@ -35,7 +35,7 @@ describe('AgentLoop', () => {
     agentLoop.onStateChange((state) => stateChanges.push(state));
 
     // Start will change state to thinking
-    const startPromise = agentLoop.start('Hello');
+    void agentLoop.start('Hello');
 
     // Give it a tick to process
     await new Promise((resolve) => setTimeout(resolve, 0));

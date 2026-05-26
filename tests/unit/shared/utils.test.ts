@@ -123,7 +123,7 @@ describe('utils', () => {
     });
 
     it('returns fallback for empty string', () => {
-      const fallback = [];
+      const fallback: unknown[] = [];
       const result = safeJsonParse('', fallback);
       expect(result).toBe(fallback);
     });
