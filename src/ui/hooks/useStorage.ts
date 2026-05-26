@@ -12,8 +12,8 @@ export function useStorage<T>(key: string, initialValue: T): [T, (value: T) => v
     });
 
     // Listen for changes
-    const listener = (changes: { [key: string]: chrome.storage.StorageChange }) => {
-      if (changes[key]) {
+    const listener = (changes: Record<string, chrome.storage.StorageChange>) => {
+      if (changes[key] && changes[key].newValue !== undefined) {
         setStoredValue(changes[key].newValue as T);
       }
     };
