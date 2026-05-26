@@ -1,6 +1,6 @@
 import { AgentLoop } from './agent/loop';
 import { globalToolRegistry } from './tools/registry';
-// import { registerBuiltInTools } from './tools/built-in'; // Will be added in Task #19
+import { registerBuiltInTools } from './tools/built-in';
 import {
   MessageType,
   createMessage,
@@ -12,8 +12,8 @@ import {
 import type { LLMConfig } from '@/shared/types';
 import { STORAGE_KEYS } from '@/shared/constants';
 
-// Register built-in tools (stub for now - Task #19 will implement)
-// registerBuiltInTools();
+// Register built-in tools
+registerBuiltInTools();
 
 // Agent instance
 let agentLoop: AgentLoop | null = null;
