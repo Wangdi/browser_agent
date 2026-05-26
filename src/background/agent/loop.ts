@@ -72,7 +72,6 @@ export class AgentLoop {
 
     try {
       const tools = globalToolRegistry.listDefinitions();
-      let response: string;
 
       // Stream response
       let assistantContent = '';
@@ -85,7 +84,7 @@ export class AgentLoop {
 
       this.callbacks.onMessage?.(assistantMessage);
 
-      response = await this.llmClient.chat(this.messages, tools, (chunk) => {
+      const response = await this.llmClient.chat(this.messages, tools, (chunk) => {
         assistantContent += chunk;
         assistantMessage.content = assistantContent;
         this.callbacks.onMessage?.(assistantMessage);
