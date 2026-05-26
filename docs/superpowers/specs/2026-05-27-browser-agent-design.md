@@ -13,7 +13,7 @@ A general-purpose browser agent that provides intelligent assistance for informa
 | **Target Users** | General users + Knowledge workers |
 | **LLM Backend** | Cloud API (BYOK), optional local model |
 | **Autonomy Level** | Task-level - user gives goal, agent plans/executes, confirm at key points |
-| **Extensibility** | Built-in tools + Plugin system + MCP protocol |
+| **Extensibility** | Built-in tools + Plugin system + MCP protocol + Skills |
 | **UI Form** | Floating orb + expandable panels |
 | **Cross-tab** | Full cross-tab capability |
 | **Content Output** | Markdown rendering |
@@ -154,35 +154,58 @@ Triggers user confirmation when:
 
 ---
 
-## 4. Plugin/MCP System Design
+## 4. Capability Extension System
 
-### Three-Layer Capability Extension
+### Four-Layer Architecture
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │                     Capability Layers                       │
 ├─────────────────────────────────────────────────────────────┤
-│ Layer 1: Built-in Tools                                     │
+│ Layer 1: Built-in Tools (原子操作)                           │
 │ ├── Page Actions: click, type, scroll, hover, select        │
 │ ├── Content: summarize, translate, extract, explain         │
 │ ├── Navigation: navigate, back, forward, reload             │
 │ └── UI: highlight, annotate, screenshot                     │
 ├─────────────────────────────────────────────────────────────┤
-│ Layer 2: Plugin System                                      │
+│ Layer 2: Plugin System (外部工具扩展)                        │
 │ ├── Manifest: plugin.json (name, version, permissions)      │
 │ ├── Tools: Register tool definitions + execution functions   │
 │ ├── UI Extensions: Panel extensions, quick actions           │
 │ └── Storage: Plugin isolated storage space                   │
 ├─────────────────────────────────────────────────────────────┤
-│ Layer 3: MCP Protocol                                       │
+│ Layer 3: MCP Protocol (外部服务连接)                         │
 │ ├── MCP Client: Connect to external MCP Servers              │
 │ ├── Tool Discovery: Auto-discover available tools            │
 │ ├── Resource Access: Read external resources                 │
 │ └── Prompt Templates: Use predefined prompt templates        │
+├─────────────────────────────────────────────────────────────┤
+│ Layer 4: Skills (任务工作流)                                 │
+│ ├── Built-in Skills: Predefined task workflows               │
+│ ├── User Skills: User-created custom workflows               │
+│ ├── Skill Composition: Tools + Prompts + Flow                │
+│ └── Skill Sharing: Import/Export skill definitions           │
 └─────────────────────────────────────────────────────────────┘
 ```
 
-### Plugin Manifest Schema
+### Layer Comparison
+
+| Layer | Purpose | Granularity | Creator | Example |
+|-------|---------|-------------|---------|---------|
+| **Built-in Tools** | Core capabilities | Atomic operation | Developers | `click`, `summarize` |
+| **Plugin System** | Extend tools | Atomic operation | Developers (code) | `save_to_notion` |
+| **MCP Protocol** | External services | Atomic operation | External servers | `query_database` |
+| **Skills** | Task workflows | Complete task | Agent / Users | `research-topic` |
+
+---
+
+### Plugin System (Layer 2)
+
+**Purpose**: Extend atomic capabilities with external tools.
+
+Plugins register new **tools** - single atomic operations that can be called by the Agent.
+
+#### Plugin Manifest Schema
 
 ```json
 {
@@ -212,7 +235,133 @@ Triggers user confirmation when:
 }
 ```
 
+#### Plugin vs Skill Example
+
+**Plugin (Tool-level)**:
+```typescript
+// A single atomic tool
+registerTool({
+  name: "search_google",
+  description: "Search Google for results",
+  execute: async (query) => { ... }
+})
+```
+
+**Skill (Task-level)** - uses multiple tools:
+```yaml
+name: research-topic
+description: Research a topic and produce a summary
+prompt: |
+  You are researching {topic}.
+  1. Use search_google to find relevant sources
+  2. Use summarize to extract key points
+  3. Use save_to_notion to store results
+tools: [search_google, summarize, save_to_notion]
+```
+
+---
+
+### Skill Layer (Layer 4)
+
+**Purpose**: Predefined task workflows combining tools, prompts, and execution flow.
+
+Skills are higher-level abstractions that orchestrate multiple tools to complete a task.
+
+#### Skill Definition Schema
+
+```yaml
+# skill manifest
+id: com.browseragent.skills.research-topic
+name: research-topic
+version: 1.0.0
+description: Research a topic and produce a comprehensive summary
+author: system | user
+
+# skill configuration
+trigger:
+  keywords: [research, investigate, look into]
+  examples:
+    - "Research the latest AI developments"
+    - "Look into React 19 features"
+
+# skill composition
+prompt: |
+  You are researching the topic: {topic}
+
+  Follow these steps:
+  1. Search for relevant information using search tools
+  2. Read and analyze the top results
+  3. Synthesize findings into a structured summary
+  4. Include sources and citations
+
+  Output format:
+  - Overview
+  - Key Findings
+  - Sources
+
+tools:
+  - search_google
+  - summarize
+  - extract
+
+flow:
+  - step: search
+    tool: search_google
+    params:
+      query: "{topic}"
+  - step: analyze
+    tool: summarize
+    params:
+      content: "{search.results}"
+  - step: output
+    type: markdown
+
+# optional: confirmation before execution
+requiresConfirm: false
+
+# optional: estimated time
+estimatedTime: 30s
+```
+
+#### Built-in Skills
+
+| Skill | Description | Tools Used |
+|-------|-------------|------------|
+| `summarize-page` | Summarize current page content | `extract`, `summarize` |
+| `translate-selection` | Translate selected text | `extract`, `translate` |
+| `fill-form` | Auto-fill form with provided data | `click`, `type`, `select` |
+| `research-topic` | Research and summarize a topic | `navigate`, `extract`, `summarize` |
+| `compare-pages` | Compare content across tabs | `switchTab`, `extract`, `summarize` |
+| `extract-data` | Extract structured data from page | `extract`, `transform` |
+| `batch-download` | Download multiple resources | `click`, `navigate` |
+
+#### User Skills
+
+Users can create custom skills through:
+
+1. **Conversation-based creation**: "Save this workflow as a skill"
+2. **Manual definition**: Edit skill YAML/JSON
+3. **Import**: Load skill from file or URL
+
+#### Skill Storage
+
+```
+chrome.storage.local
+├── skills/
+│   ├── built-in/           # System skills (read-only)
+│   │   ├── summarize-page.yaml
+│   │   └── research-topic.yaml
+│   ├── user/               # User-created skills
+│   │   └── my-workflow.yaml
+│   └── imported/           # Imported skills
+│       └── shared-skill.yaml
+```
+
+---
+
 ### Unified Tool Interface
+
+All tools from Built-in, Plugin, and MCP layers share the same interface:
 
 ```typescript
 interface Tool {
@@ -231,6 +380,8 @@ interface ToolResult {
   requiresFollowUp?: boolean;
 }
 ```
+
+---
 
 ### MCP Integration Architecture
 
@@ -322,6 +473,10 @@ chrome.storage.local
 ├── plugins/
 │   ├── installed: [{ id, version, enabled }, ...]
 │   └── {pluginId}/settings: { ... }
+├── skills/
+│   ├── built-in: [{ id, name, ... }, ...]
+│   ├── user: [{ id, name, ... }, ...]
+│   └── imported: [{ id, name, ... }, ...]
 ├── history/
 │   └── conversations: [{ id, title, messages, timestamp }, ...]
 └── cache/
@@ -429,6 +584,10 @@ browser-agent-extension/
 │   ├── plugins/                    # Plugin system
 │   │   ├── loader.ts
 │   │   └── sandbox.ts
+│   ├── skills/                     # Skill system
+│   │   ├── registry.ts
+│   │   ├── executor.ts
+│   │   └── creator.ts
 │   └── shared/                     # Shared code
 │       ├── types.ts
 │       ├── constants.ts
@@ -469,10 +628,13 @@ browser-agent-extension/
 ### Phase 3: Extension Ecosystem
 - Plugin system
 - MCP protocol integration
+- Skills system (built-in skills)
 - Cross-tab capabilities
 
-### Phase 4: Cloud Service (Optional)
-- Backend service
+### Phase 4: User Skills & Cloud
+- User skill creation
+- Skill import/export
+- Backend service (optional)
 - User authentication
 - Cloud sync
 
