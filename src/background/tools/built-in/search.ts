@@ -23,8 +23,12 @@ export const searchTool: Tool = {
     },
     required: ['query'],
   },
-  async execute(params: { query: string; caseSensitive?: boolean; maxResults?: number }): Promise<ToolResult> {
+  async execute(params: Record<string, unknown>): Promise<ToolResult> {
     try {
+      const query = String(params.query ?? '');
+      const caseSensitive = Boolean(params.caseSensitive);
+      const maxResults = Number(params.maxResults) || 10;
+
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (!tab.id) {
         return { success: false, error: 'No active tab' };
@@ -32,7 +36,7 @@ export const searchTool: Tool = {
 
       const results = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        func: (query: string, caseSensitive: boolean, maxResults: number) => {
+        func: (searchQuery: string, isCaseSensitive: boolean, limit: number) => {
           const matches: Array<{
             text: string;
             tagName: string;
@@ -47,12 +51,12 @@ export const searchTool: Tool = {
           );
 
           let node;
-          while ((node = walker.nextNode()) && matches.length < maxResults) {
+          while ((node = walker.nextNode()) && matches.length < limit) {
             const text = node.textContent || '';
-            const searchText = caseSensitive ? text : text.toLowerCase();
-            const searchQuery = caseSensitive ? query : query.toLowerCase();
+            const searchText = isCaseSensitive ? text : text.toLowerCase();
+            const searchTarget = isCaseSensitive ? searchQuery : searchQuery.toLowerCase();
 
-            if (searchText.includes(searchQuery)) {
+            if (searchText.includes(searchTarget)) {
               const element = node.parentElement;
               if (element) {
                 // Get XPath
@@ -76,8 +80,8 @@ export const searchTool: Tool = {
                 };
 
                 // Get context (surrounding text)
-                const contextStart = Math.max(0, searchText.indexOf(searchQuery) - 50);
-                const contextEnd = Math.min(searchText.length, searchText.indexOf(searchQuery) + query.length + 50);
+                const contextStart = Math.max(0, searchText.indexOf(searchTarget) - 50);
+                const contextEnd = Math.min(searchText.length, searchText.indexOf(searchTarget) + searchTarget.length + 50);
 
                 matches.push({
                   text: text.slice(contextStart, contextEnd),
@@ -91,15 +95,15 @@ export const searchTool: Tool = {
 
           return matches;
         },
-        args: [params.query, params.caseSensitive || false, params.maxResults || 10],
+        args: [query, caseSensitive, maxResults],
       });
 
       return {
         success: true,
         data: {
-          query: params.query,
+          query,
           matches: results[0].result,
-          count: (results[0].result as unknown[]).length,
+          count: Array.isArray(results[0].result) ? results[0].result.length : 0,
         },
       };
     } catch (error) {

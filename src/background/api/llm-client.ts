@@ -111,7 +111,7 @@ Use the provided tools when appropriate to help the user. Always respond helpful
       function: {
         name: tool.name,
         description: tool.description,
-        parameters: tool.parameters,
+        parameters: tool.parameters as Record<string, unknown>,
       },
     }));
   }

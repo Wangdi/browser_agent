@@ -1,7 +1,6 @@
 import type { Conversation, ConversationExport, Message } from '@/shared/types';
 
 const STORAGE_KEY = 'browser_agent_conversations';
-const SETTINGS_KEY = 'browser_agent_settings';
 const CURRENT_CONV_KEY = 'browser_agent_current';
 
 export class ConversationStorage {
@@ -9,8 +8,9 @@ export class ConversationStorage {
 
   async load(): Promise<void> {
     const data = await chrome.storage.local.get(STORAGE_KEY);
-    if (data[STORAGE_KEY]) {
-      const list: Conversation[] = JSON.parse(data[STORAGE_KEY]);
+    const storedData = data[STORAGE_KEY];
+    if (storedData && typeof storedData === 'string') {
+      const list: Conversation[] = JSON.parse(storedData);
       this.conversations = new Map(list.map((c) => [c.id, c]));
     }
   }
@@ -129,7 +129,8 @@ export class ConversationStorage {
 
   async getCurrentId(): Promise<string | null> {
     const data = await chrome.storage.local.get(CURRENT_CONV_KEY);
-    return data[CURRENT_CONV_KEY] || null;
+    const id = data[CURRENT_CONV_KEY] as string | undefined;
+    return id ?? null;
   }
 
   async setCurrentId(id: string | null): Promise<void> {

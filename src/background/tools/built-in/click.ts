@@ -35,7 +35,7 @@ export const clickTool: Tool = {
 
       const results = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        func: (selector: string | null, xpath: string | null, waitFor: number) => {
+        func: (selector: string | null, xpath: string | null, _waitFor: number) => {
           let element: Element | null = null;
 
           if (selector) {
