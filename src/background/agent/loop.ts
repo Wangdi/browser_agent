@@ -1,8 +1,8 @@
-import type { AgentState, Message } from '@/shared/types';
+import type { AgentState, Message, ToolCallData } from '@/shared/types';
 import { LLMClient } from '../api/llm-client';
 import { globalToolRegistry } from '../tools/registry';
 import { ToolExecutor } from './executor';
-import type { AgentCallbacks, LoopResult, AgentAction } from './types';
+import type { AgentCallbacks, LoopResult } from './types';
 
 export class AgentLoop {
   private state: AgentState = 'idle';
@@ -11,8 +11,15 @@ export class AgentLoop {
   private callbacks: AgentCallbacks = {};
   private messages: Message[] = [];
   private abortController: AbortController | null = null;
+  private currentConversationId: string | null = null;
+  private maxToolRounds: number = 10;
 
-  constructor(llmConfig: { provider: 'openai' | 'anthropic' | 'google'; apiKey: string; model: string }) {
+  constructor(llmConfig: {
+    provider: 'openai' | 'anthropic' | 'google' | 'custom';
+    apiKey: string;
+    model: string;
+    endpoint?: string;
+  }) {
     this.llmClient = new LLMClient(llmConfig);
     this.executor = new ToolExecutor();
   }
@@ -25,7 +32,13 @@ export class AgentLoop {
     return this.currentConversationId;
   }
 
-  private currentConversationId: string | null = null;
+  getMessages(): Message[] {
+    return [...this.messages];
+  }
+
+  clearMessages(): void {
+    this.messages = [];
+  }
 
   onMessage(callback: (message: Message) => void): void {
     this.callbacks.onMessage = callback;
@@ -59,7 +72,7 @@ export class AgentLoop {
     this.callbacks.onMessage?.(userMessage);
 
     // Process loop
-    return this.processLoop();
+    return this.processLoop(0);
   }
 
   stop(): void {
@@ -67,7 +80,17 @@ export class AgentLoop {
     this.setState('idle');
   }
 
-  private async processLoop(): Promise<LoopResult> {
+  private async processLoop(round: number): Promise<LoopResult> {
+    // Prevent infinite loops
+    if (round >= this.maxToolRounds) {
+      this.setState('idle');
+      return {
+        success: false,
+        messages: this.messages,
+        error: 'Maximum tool rounds reached. Please try a simpler request.',
+      };
+    }
+
     this.setState('thinking');
 
     try {
@@ -90,31 +113,57 @@ export class AgentLoop {
         this.callbacks.onMessage?.(assistantMessage);
       });
 
-      assistantMessage.content = response;
+      assistantMessage.content = response.content;
+
+      // Add tool call data if present
+      if (response.toolCalls.length > 0) {
+        assistantMessage.toolCalls = response.toolCalls.map((tc) => ({
+          id: tc.id,
+          name: tc.function.name,
+          arguments: JSON.parse(tc.function.arguments),
+        }));
+      }
+
       this.messages.push(assistantMessage);
 
       // Check for tool calls in response
-      const toolCalls = this.parseToolCalls(response);
-      if (toolCalls.length > 0) {
+      if (response.toolCalls.length > 0) {
         this.setState('acting');
 
-        for (const call of toolCalls) {
-          this.callbacks.onToolCall?.(call.toolName!, call.toolParams!);
+        // Execute all tool calls
+        const toolResults: ToolCallData[] = [];
 
-          const result = await this.executor.execute(call.toolName!, call.toolParams!);
+        for (const tc of response.toolCalls) {
+          const toolName = tc.function.name;
+          const params = JSON.parse(tc.function.arguments);
+
+          this.callbacks.onToolCall?.(toolName, params);
+
+          const result = await this.executor.execute(toolName, params);
+
+          toolResults.push({
+            id: tc.id,
+            name: toolName,
+            arguments: params,
+            result: result.data,
+          });
 
           // Add tool result as system message
           const toolMessage: Message = {
             id: this.generateId(),
-            role: 'system',
-            content: JSON.stringify({ tool: call.toolName, result }),
+            role: 'tool',
+            content: JSON.stringify({
+              tool: toolName,
+              result: result.success ? result.data : { error: result.error },
+            }),
             timestamp: Date.now(),
           };
           this.messages.push(toolMessage);
+          this.callbacks.onMessage?.(toolMessage);
         }
 
         // Continue loop with tool results
-        return this.processLoop();
+        return this.processLoop(round + 1);
       }
 
       this.setState('idle');
@@ -122,36 +171,29 @@ export class AgentLoop {
       return {
         success: true,
         messages: this.messages,
+        conversationId: this.currentConversationId,
       };
     } catch (error) {
       this.setState('error');
 
+      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+
+      // Add error message
+      const errorMsg: Message = {
+        id: this.generateId(),
+        role: 'system',
+        content: `Error: ${errorMessage}`,
+        timestamp: Date.now(),
+      };
+      this.messages.push(errorMsg);
+      this.callbacks.onMessage?.(errorMsg);
+
       return {
         success: false,
         messages: this.messages,
-        error: error instanceof Error ? error.message : 'Unknown error',
+        error: errorMessage,
       };
     }
-  }
-
-  private parseToolCalls(response: string): AgentAction[] {
-    const calls: AgentAction[] = [];
-
-    // Look for JSON tool calls in response
-    const jsonRegex = /\{"tool":\s*"([^"]+)",\s*"params":\s*(\{[^}]+\})\}/g;
-    let match;
-
-    while ((match = jsonRegex.exec(response)) !== null) {
-      try {
-        const toolName = match[1];
-        const params = JSON.parse(match[2]);
-        calls.push({ type: 'tool_call', toolName, toolParams: params });
-      } catch {
-        // Invalid JSON, skip
-      }
-    }
-
-    return calls;
   }
 
   private generateId(): string {
