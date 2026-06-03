@@ -86,7 +86,7 @@ describe('FullPanel', () => {
         />
       );
 
-      const panel = screen.getByText('Browser Agent').closest('div.full-panel');
+      const panel = screen.getByText('Browser Agent').closest('div.full-panel') as HTMLElement | null;
       expect(panel?.style.left).toBe('200px');
       expect(panel?.style.top).toBe('300px');
     });

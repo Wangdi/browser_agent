@@ -44,7 +44,7 @@ describe('AgentLoop', () => {
     globalToolRegistry.clear();
 
     fetchMock = vi.fn();
-    global.fetch = fetchMock;
+    global.fetch = fetchMock as typeof fetch;
 
     agentLoop = new AgentLoop(mockLLMConfig);
   });
@@ -194,7 +194,7 @@ describe('AgentLoop', () => {
         return createStreamResponse(['Response']);
       });
 
-      const startPromise = agentLoop.start('Hello');
+      void agentLoop.start('Hello');
 
       // Wait a tick for processing to start
       await new Promise((resolve) => setTimeout(resolve, 10));
