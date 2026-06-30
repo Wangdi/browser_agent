@@ -1,4 +1,5 @@
-import type { AgentState, Message, ToolCallData } from '@/shared/types';
+import type { AgentState, Message, PageContext } from '@/shared/types';
+import { MessageType, createMessage, type PageContextPayload } from '@/shared/messaging';
 import { LLMClient } from '../api/llm-client';
 import { globalToolRegistry } from '../tools/registry';
 import { ToolExecutor } from './executor';
@@ -52,6 +53,10 @@ export class AgentLoop {
     this.callbacks.onToolCall = callback;
   }
 
+  setRetryConfig(config: { maxRetries?: number; baseDelay?: number; maxDelay?: number }): void {
+    this.llmClient.setRetryConfig(config);
+  }
+
   private setState(newState: AgentState): void {
     this.state = newState;
     this.callbacks.onStateChange?.(newState);
@@ -60,6 +65,18 @@ export class AgentLoop {
   async start(userInput: string, conversationId?: string): Promise<LoopResult> {
     this.currentConversationId = conversationId || this.generateConversationId();
     this.abortController = new AbortController();
+
+    // Fetch page context so the LLM can interact with the current page
+    const pageContext = await this.fetchPageContext();
+    if (pageContext) {
+      const contextMessage: Message = {
+        id: this.generateId(),
+        role: 'system',
+        content: this.formatPageContext(pageContext),
+        timestamp: Date.now(),
+      };
+      this.messages.push(contextMessage);
+    }
 
     // Add user message
     const userMessage: Message = {
@@ -73,6 +90,51 @@ export class AgentLoop {
 
     // Process loop
     return this.processLoop(0);
+  }
+
+  private async fetchPageContext(): Promise<PageContext | null> {
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab?.id) return null;
+
+      const message = createMessage(MessageType.GET_PAGE_CONTEXT, {});
+      const response = await chrome.tabs.sendMessage(tab.id, message);
+      const payload = response as PageContextPayload;
+
+      if (!payload?.url) return null;
+
+      return {
+        url: payload.url,
+        title: payload.title,
+        content: payload.content,
+        selection: payload.selection,
+      };
+    } catch {
+      // Content script may not be loaded (e.g. chrome:// pages, PDF viewer)
+      return null;
+    }
+  }
+
+  private formatPageContext(ctx: PageContext): string {
+    const parts: string[] = [
+      'Current page context:',
+      `URL: ${ctx.url}`,
+      `Title: ${ctx.title}`,
+    ];
+
+    if (ctx.selection) {
+      parts.push(`Selected text: ${ctx.selection}`);
+    }
+
+    // Truncate page content to avoid exceeding token limits
+    const maxContentLength = 8000;
+    const content = ctx.content.length > maxContentLength
+      ? ctx.content.slice(0, maxContentLength) + '... [truncated]'
+      : ctx.content;
+    parts.push(`Page content:
+${content}`);
+
+    return parts.join('\n');
   }
 
   stop(): void {
@@ -131,8 +193,6 @@ export class AgentLoop {
         this.setState('acting');
 
         // Execute all tool calls
-        const toolResults: ToolCallData[] = [];
-
         for (const tc of response.toolCalls) {
           const toolName = tc.function.name;
           const params = JSON.parse(tc.function.arguments);
@@ -141,22 +201,16 @@ export class AgentLoop {
 
           const result = await this.executor.execute(toolName, params);
 
-          toolResults.push({
-            id: tc.id,
-            name: toolName,
-            arguments: params,
-            result: result.data,
-          });
-
           // Add tool result as system message
           const toolMessage: Message = {
             id: this.generateId(),
             role: 'tool',
             content: JSON.stringify({
               tool: toolName,
-              result: result.success ? result.data : { error: result.error },
+              result: result,
             }),
             timestamp: Date.now(),
+            toolCallId: tc.id,
           };
           this.messages.push(toolMessage);
           this.callbacks.onMessage?.(toolMessage);

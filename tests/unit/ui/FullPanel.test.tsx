@@ -7,6 +7,7 @@ describe('FullPanel', () => {
   const mockOnSubmit = vi.fn();
   const mockOnClose = vi.fn();
   const mockOnDrag = vi.fn();
+  const mockOnOpenSettings = vi.fn();
   const defaultPosition = { x: 100, y: 100 };
 
   const createMessage = (id: string, role: 'user' | 'assistant', content: string): Message => ({
@@ -20,6 +21,7 @@ describe('FullPanel', () => {
     mockOnSubmit.mockClear();
     mockOnClose.mockClear();
     mockOnDrag.mockClear();
+    mockOnOpenSettings.mockClear();
   });
 
   describe('rendering', () => {
@@ -30,6 +32,7 @@ describe('FullPanel', () => {
           state="idle"
           onSubmit={mockOnSubmit}
           onClose={mockOnClose}
+          onOpenSettings={mockOnOpenSettings}
           position={defaultPosition}
           onDrag={mockOnDrag}
         />
@@ -50,6 +53,7 @@ describe('FullPanel', () => {
           state="idle"
           onSubmit={mockOnSubmit}
           onClose={mockOnClose}
+          onOpenSettings={mockOnOpenSettings}
           position={defaultPosition}
           onDrag={mockOnDrag}
         />
@@ -66,6 +70,7 @@ describe('FullPanel', () => {
           state="idle"
           onSubmit={mockOnSubmit}
           onClose={mockOnClose}
+          onOpenSettings={mockOnOpenSettings}
           position={defaultPosition}
           onDrag={mockOnDrag}
         />
@@ -81,6 +86,7 @@ describe('FullPanel', () => {
           state="idle"
           onSubmit={mockOnSubmit}
           onClose={mockOnClose}
+          onOpenSettings={mockOnOpenSettings}
           position={{ x: 200, y: 300 }}
           onDrag={mockOnDrag}
         />
@@ -109,6 +115,7 @@ describe('FullPanel', () => {
             state={state}
             onSubmit={mockOnSubmit}
             onClose={mockOnClose}
+            onOpenSettings={mockOnOpenSettings}
             position={defaultPosition}
             onDrag={mockOnDrag}
           />
@@ -127,6 +134,7 @@ describe('FullPanel', () => {
           state="idle"
           onSubmit={mockOnSubmit}
           onClose={mockOnClose}
+          onOpenSettings={mockOnOpenSettings}
           position={defaultPosition}
           onDrag={mockOnDrag}
         />
@@ -146,6 +154,7 @@ describe('FullPanel', () => {
           state="thinking"
           onSubmit={mockOnSubmit}
           onClose={mockOnClose}
+          onOpenSettings={mockOnOpenSettings}
           position={defaultPosition}
           onDrag={mockOnDrag}
         />
@@ -162,6 +171,7 @@ describe('FullPanel', () => {
           state="acting"
           onSubmit={mockOnSubmit}
           onClose={mockOnClose}
+          onOpenSettings={mockOnOpenSettings}
           position={defaultPosition}
           onDrag={mockOnDrag}
         />
@@ -169,6 +179,42 @@ describe('FullPanel', () => {
 
       const textarea = screen.getByPlaceholderText('Type a message...');
       expect(textarea).toBeDisabled();
+    });
+  });
+
+  describe('settings interaction', () => {
+    it('calls onOpenSettings when settings button clicked', () => {
+      render(
+        <FullPanel
+          messages={[]}
+          state="idle"
+          onSubmit={mockOnSubmit}
+          onClose={mockOnClose}
+          onOpenSettings={mockOnOpenSettings}
+          position={defaultPosition}
+          onDrag={mockOnDrag}
+        />
+      );
+
+      fireEvent.click(screen.getByLabelText('Open settings'));
+
+      expect(mockOnOpenSettings).toHaveBeenCalledTimes(1);
+    });
+
+    it('has accessible settings button', () => {
+      render(
+        <FullPanel
+          messages={[]}
+          state="idle"
+          onSubmit={mockOnSubmit}
+          onClose={mockOnClose}
+          onOpenSettings={mockOnOpenSettings}
+          position={defaultPosition}
+          onDrag={mockOnDrag}
+        />
+      );
+
+      expect(screen.getByLabelText('Open settings')).toBeInTheDocument();
     });
   });
 
@@ -180,6 +226,7 @@ describe('FullPanel', () => {
           state="idle"
           onSubmit={mockOnSubmit}
           onClose={mockOnClose}
+          onOpenSettings={mockOnOpenSettings}
           position={defaultPosition}
           onDrag={mockOnDrag}
         />
@@ -199,6 +246,7 @@ describe('FullPanel', () => {
           state="idle"
           onSubmit={mockOnSubmit}
           onClose={mockOnClose}
+          onOpenSettings={mockOnOpenSettings}
           position={defaultPosition}
           onDrag={mockOnDrag}
         />
@@ -220,6 +268,7 @@ describe('FullPanel', () => {
           state="idle"
           onSubmit={mockOnSubmit}
           onClose={mockOnClose}
+          onOpenSettings={mockOnOpenSettings}
           position={defaultPosition}
           onDrag={mockOnDrag}
         />
@@ -240,6 +289,7 @@ describe('FullPanel', () => {
           state="idle"
           onSubmit={mockOnSubmit}
           onClose={mockOnClose}
+          onOpenSettings={mockOnOpenSettings}
           position={defaultPosition}
           onDrag={mockOnDrag}
         />

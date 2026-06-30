@@ -62,7 +62,7 @@ describe('types', () => {
       const tool: ToolDefinition = {
         name: 'click',
         description: 'Click an element',
-        parameters: { selector: { type: 'string' } }
+        parameters: { type: 'object', properties: { selector: { type: 'string' } } }
       };
       expect(tool.name).toBe('click');
       expect(tool.description).toBe('Click an element');

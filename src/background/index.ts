@@ -32,18 +32,23 @@ function setupAgentCallbacks(): void {
   if (!agentLoop) return;
 
   agentLoop.onMessage((message) => {
-    // Send message to UI
+    // Only forward assistant and tool messages to the UI.
+    // User messages are added optimistically by the UI hook,
+    // and system/error messages are conveyed via state changes.
+    if (message.role !== 'assistant' && message.role !== 'tool') return;
+
     chrome.runtime.sendMessage(
       createMessage(MessageType.AGENT_RESPONSE, {
         content: message.content,
-        conversationId: message.id,
-        done: true,
+        conversationId: agentLoop!.getConversationId() ?? '',
+        messageId: message.id,
+        role: message.role,
+        done: agentLoop!.getState() === 'idle',
       } as AgentResponsePayload)
     );
   });
 
   agentLoop.onStateChange((state) => {
-    // Broadcast state change
     chrome.runtime.sendMessage(
       createMessage(MessageType.AGENT_STATE_CHANGE, {
         state,

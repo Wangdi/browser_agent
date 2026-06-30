@@ -34,6 +34,8 @@ export interface UserInputPayload {
 export interface AgentResponsePayload {
   content: string;
   conversationId: string;
+  messageId: string;
+  role: 'user' | 'assistant' | 'system' | 'tool';
   done: boolean;
 }
 

@@ -49,6 +49,8 @@ describe('LLMClient', () => {
     fetchMock = vi.fn();
     global.fetch = fetchMock;
     client = new LLMClient(mockOpenAIConfig);
+    // Disable retries for predictable error tests
+    client.setRetryConfig({ maxRetries: 0 });
     vi.clearAllMocks();
   });
 
@@ -69,15 +71,15 @@ describe('LLMClient', () => {
     it('getConfig() returns a copy of config', () => {
       const config1 = client.getConfig();
       const config2 = client.getConfig();
-      expect(config1).not.toBe(config2); // Different references
-      expect(config1).toEqual(config2); // Same values
+      expect(config1).not.toBe(config2);
+      expect(config1).toEqual(config2);
     });
 
     it('updateConfig() merges partial config', () => {
       client.updateConfig({ model: 'gpt-4' });
       expect(client.getConfig().model).toBe('gpt-4');
-      expect(client.getConfig().provider).toBe('openai'); // Unchanged
-      expect(client.getConfig().apiKey).toBe('test-openai-key'); // Unchanged
+      expect(client.getConfig().provider).toBe('openai');
+      expect(client.getConfig().apiKey).toBe('test-openai-key');
     });
 
     it('updateConfig() can change provider', () => {
@@ -108,14 +110,12 @@ describe('LLMClient', () => {
       const systemPrompt = client.buildSystemPrompt(mockTools);
       expect(systemPrompt).toContain('You are a helpful browser assistant');
       expect(systemPrompt).toContain('Available tools:');
-      expect(systemPrompt).toContain('{"tool": "tool_name", "params": {...}}');
     });
 
     it('handles empty tools array', () => {
       const systemPrompt = client.buildSystemPrompt([]);
       expect(systemPrompt).toContain('Available tools:');
       expect(systemPrompt).toContain('You are a helpful browser assistant');
-      // Empty tools result in empty line after "Available tools:"
       expect(systemPrompt).not.toContain('- undefined');
     });
 
@@ -170,6 +170,62 @@ describe('LLMClient', () => {
       expect(keys).not.toContain('id');
       expect(keys).not.toContain('timestamp');
     });
+
+    it('formats tool result messages with tool_call_id', () => {
+      const toolMessages: Message[] = [
+        {
+          id: '1',
+          role: 'tool',
+          content: JSON.stringify({ tool: 'click', result: { clicked: true } }),
+          timestamp: Date.now(),
+          toolCallId: 'call-abc',
+        },
+      ];
+      const formatted = client.formatMessages(toolMessages);
+      expect(formatted[0].role).toBe('tool');
+      expect(formatted[0].tool_call_id).toBe('call-abc');
+      expect(formatted[0].name).toBe('click');
+    });
+
+    it('formats assistant messages with native tool_calls', () => {
+      const assistantMessages: Message[] = [
+        {
+          id: '1',
+          role: 'assistant',
+          content: '',
+          timestamp: Date.now(),
+          toolCalls: [
+            { id: 'call-1', name: 'click', arguments: { selector: '#btn' } },
+          ],
+        },
+      ];
+      const formatted = client.formatMessages(assistantMessages);
+      expect(formatted[0].role).toBe('assistant');
+      expect(formatted[0].tool_calls).toBeDefined();
+      expect(formatted[0].tool_calls).toHaveLength(1);
+      expect(formatted[0].tool_calls![0].id).toBe('call-1');
+      expect(formatted[0].tool_calls![0].type).toBe('function');
+      expect(formatted[0].tool_calls![0].function.name).toBe('click');
+      expect(JSON.parse(formatted[0].tool_calls![0].function.arguments)).toEqual({ selector: '#btn' });
+    });
+  });
+
+  // ============================================
+  // formatToolsForOpenAI()
+  // ============================================
+  describe('formatToolsForOpenAI()', () => {
+    it('wraps tools in OpenAI function format', () => {
+      const formatted = client.formatToolsForOpenAI(mockTools);
+      expect(formatted).toHaveLength(2);
+      expect(formatted[0].type).toBe('function');
+      expect(formatted[0].function.name).toBe('click_element');
+      expect(formatted[0].function.description).toBe('Click on an element');
+    });
+
+    it('handles empty tools array', () => {
+      const formatted = client.formatToolsForOpenAI([]);
+      expect(formatted).toHaveLength(0);
+    });
   });
 
   // ============================================
@@ -180,7 +236,7 @@ describe('LLMClient', () => {
       choices: [{ message: { content: 'Hello! How can I help you?' } }],
     };
 
-    it('success without streaming', async () => {
+    it('success without streaming returns {content, toolCalls}', async () => {
       fetchMock.mockResolvedValueOnce({
         ok: true,
         json: async () => openAIResponse,
@@ -188,7 +244,8 @@ describe('LLMClient', () => {
 
       const result = await client.chat(mockMessages, mockTools);
 
-      expect(result).toBe('Hello! How can I help you?');
+      expect(result.content).toBe('Hello! How can I help you?');
+      expect(result.toolCalls).toEqual([]);
       expect(fetchMock).toHaveBeenCalledTimes(1);
 
       const [url, options] = fetchMock.mock.calls[0];
@@ -220,7 +277,8 @@ describe('LLMClient', () => {
         streamedChunks.push(chunk);
       });
 
-      expect(result).toBe('Hello there!');
+      expect(result.content).toBe('Hello there!');
+      expect(result.toolCalls).toEqual([]);
       expect(streamedChunks).toEqual(['Hello', ' there', '!']);
     });
 
@@ -276,7 +334,7 @@ describe('LLMClient', () => {
       await expect(client.chat(mockMessages, mockTools, onStream)).rejects.toThrow('No response body');
     });
 
-    it('sends tools in request when provided', async () => {
+    it('sends tools in OpenAI function format when provided', async () => {
       fetchMock.mockResolvedValueOnce({
         ok: true,
         json: async () => openAIResponse,
@@ -285,7 +343,16 @@ describe('LLMClient', () => {
       await client.chat(mockMessages, mockTools);
 
       const body = JSON.parse(fetchMock.mock.calls[0][1].body);
-      expect(body.tools).toEqual(mockTools);
+      expect(body.tools).toBeDefined();
+      expect(body.tools).toHaveLength(2);
+      expect(body.tools[0]).toEqual({
+        type: 'function',
+        function: {
+          name: 'click_element',
+          description: 'Click on an element',
+          parameters: { type: 'object', properties: { selector: { type: 'string' } } },
+        },
+      });
     });
 
     it('does not send tools in request when empty', async () => {
@@ -325,6 +392,33 @@ describe('LLMClient', () => {
       expect(body.messages).toHaveLength(4); // 1 system + 3 user/assistant messages
       expect(body.messages[1]).toEqual({ role: 'user', content: 'Hello' });
     });
+
+    it('extracts native tool calls from OpenAI response', async () => {
+      const toolCallResponse = {
+        choices: [{
+          message: {
+            content: null,
+            tool_calls: [{
+              id: 'call_abc',
+              type: 'function',
+              function: { name: 'click_element', arguments: '{"selector":"#btn"}' },
+            }],
+          },
+        }],
+      };
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        json: async () => toolCallResponse,
+      });
+
+      const result = await client.chat(mockMessages, mockTools);
+
+      expect(result.content).toBe('');
+      expect(result.toolCalls).toHaveLength(1);
+      expect(result.toolCalls[0].id).toBe('call_abc');
+      expect(result.toolCalls[0].function.name).toBe('click_element');
+      expect(result.toolCalls[0].function.arguments).toBe('{"selector":"#btn"}');
+    });
   });
 
   // ============================================
@@ -337,6 +431,7 @@ describe('LLMClient', () => {
 
     it('uses OpenAI endpoint', async () => {
       const openAIClient = new LLMClient(mockOpenAIConfig);
+      openAIClient.setRetryConfig({ maxRetries: 0 });
       fetchMock.mockResolvedValueOnce({ ok: true, json: async () => openAIResponse });
 
       await openAIClient.chat(mockMessages, []);
@@ -346,6 +441,7 @@ describe('LLMClient', () => {
 
     it('uses Anthropic endpoint', async () => {
       const anthropicClient = new LLMClient(mockAnthropicConfig);
+      anthropicClient.setRetryConfig({ maxRetries: 0 });
       const anthropicResponse = {
         content: [{ text: 'Anthropic response' }],
       };
@@ -358,6 +454,7 @@ describe('LLMClient', () => {
 
     it('uses Google endpoint with model in URL', async () => {
       const googleClient = new LLMClient(mockGoogleConfig);
+      googleClient.setRetryConfig({ maxRetries: 0 });
       const googleResponse = {
         candidates: [{ content: { parts: [{ text: 'Google response' }] } }],
       };
@@ -371,7 +468,6 @@ describe('LLMClient', () => {
     });
 
     it('throws for unknown provider after config update', async () => {
-      // TypeScript would catch this at compile time, but runtime safety test
       client.updateConfig({ provider: 'unknown' as LLMConfig['provider'] });
       await expect(client.chat(mockMessages, [])).rejects.toThrow('Unknown provider: unknown');
     });
@@ -387,6 +483,7 @@ describe('LLMClient', () => {
 
     it('sets OpenAI headers with Authorization', async () => {
       const openAIClient = new LLMClient(mockOpenAIConfig);
+      openAIClient.setRetryConfig({ maxRetries: 0 });
       fetchMock.mockResolvedValueOnce({ ok: true, json: async () => openAIResponse });
 
       await openAIClient.chat(mockMessages, []);
@@ -398,6 +495,7 @@ describe('LLMClient', () => {
 
     it('sets Anthropic headers with x-api-key and anthropic-version', async () => {
       const anthropicClient = new LLMClient(mockAnthropicConfig);
+      anthropicClient.setRetryConfig({ maxRetries: 0 });
       const anthropicResponse = { content: [{ text: 'Response' }] };
       fetchMock.mockResolvedValueOnce({ ok: true, json: async () => anthropicResponse });
 
@@ -412,6 +510,7 @@ describe('LLMClient', () => {
 
     it('sets Google headers with x-goog-api-key', async () => {
       const googleClient = new LLMClient(mockGoogleConfig);
+      googleClient.setRetryConfig({ maxRetries: 0 });
       const googleResponse = { candidates: [{ content: { parts: [{ text: 'Response' }] } }] };
       fetchMock.mockResolvedValueOnce({ ok: true, json: async () => googleResponse });
 
@@ -445,48 +544,55 @@ describe('LLMClient', () => {
       fetchMock.mockResolvedValueOnce({ ok: true, json: async () => openAIResponse });
 
       const result = await client.chat(mockMessages, []);
-      expect(result).toBe('OpenAI response content');
+      expect(result.content).toBe('OpenAI response content');
+      expect(result.toolCalls).toEqual([]);
     });
 
     it('extracts Anthropic format', async () => {
       const anthropicClient = new LLMClient(mockAnthropicConfig);
+      anthropicClient.setRetryConfig({ maxRetries: 0 });
       const anthropicResponse = {
         content: [{ text: 'Anthropic response content' }],
       };
       fetchMock.mockResolvedValueOnce({ ok: true, json: async () => anthropicResponse });
 
       const result = await anthropicClient.chat(mockMessages, []);
-      expect(result).toBe('Anthropic response content');
+      expect(result.content).toBe('Anthropic response content');
+      expect(result.toolCalls).toEqual([]);
     });
 
     it('extracts Google format', async () => {
       const googleClient = new LLMClient(mockGoogleConfig);
+      googleClient.setRetryConfig({ maxRetries: 0 });
       const googleResponse = {
         candidates: [{ content: { parts: [{ text: 'Google ' }, { text: 'response' }] } }],
       };
       fetchMock.mockResolvedValueOnce({ ok: true, json: async () => googleResponse });
 
       const result = await googleClient.chat(mockMessages, []);
-      expect(result).toBe('Google response');
+      expect(result.content).toBe('Google response');
+      expect(result.toolCalls).toEqual([]);
     });
 
     it('extracts single part from Google format', async () => {
       const googleClient = new LLMClient(mockGoogleConfig);
+      googleClient.setRetryConfig({ maxRetries: 0 });
       const googleResponse = {
         candidates: [{ content: { parts: [{ text: 'Single part response' }] } }],
       };
       fetchMock.mockResolvedValueOnce({ ok: true, json: async () => googleResponse });
 
       const result = await googleClient.chat(mockMessages, []);
-      expect(result).toBe('Single part response');
+      expect(result.content).toBe('Single part response');
     });
 
-    it('returns empty string for unknown format', async () => {
+    it('returns empty content for unknown format', async () => {
       const unknownResponse = { some: 'unknown format' };
       fetchMock.mockResolvedValueOnce({ ok: true, json: async () => unknownResponse });
 
       const result = await client.chat(mockMessages, []);
-      expect(result).toBe('');
+      expect(result.content).toBe('');
+      expect(result.toolCalls).toEqual([]);
     });
   });
 
@@ -512,7 +618,8 @@ describe('LLMClient', () => {
       const chunks: string[] = [];
       const result = await client.chat(mockMessages, [], (chunk) => chunks.push(chunk));
 
-      expect(result).toBe('Streamed content');
+      expect(result.content).toBe('Streamed content');
+      expect(result.toolCalls).toEqual([]);
       expect(chunks).toEqual(['Streamed ', 'content']);
     });
 
@@ -534,7 +641,7 @@ describe('LLMClient', () => {
       const chunks: string[] = [];
       const result = await client.chat(mockMessages, [], (chunk) => chunks.push(chunk));
 
-      expect(result).toBe('text');
+      expect(result.content).toBe('text');
       expect(chunks).toEqual(['text']);
     });
 
@@ -554,7 +661,7 @@ describe('LLMClient', () => {
       });
 
       const result = await client.chat(mockMessages, [], () => {});
-      expect(result).toBe('valid');
+      expect(result.content).toBe('valid');
     });
 
     it('handles multiple chunks in single read', async () => {
@@ -575,7 +682,7 @@ describe('LLMClient', () => {
       });
 
       const result = await client.chat(mockMessages, [], () => {});
-      expect(result).toBe('Part1Part2');
+      expect(result.content).toBe('Part1Part2');
     });
 
     it('handles [DONE] marker', async () => {
@@ -594,7 +701,7 @@ describe('LLMClient', () => {
       });
 
       const result = await client.chat(mockMessages, [], () => {});
-      expect(result).toBe('Final');
+      expect(result.content).toBe('Final');
     });
 
     it('filters empty lines in stream', async () => {
@@ -613,7 +720,7 @@ describe('LLMClient', () => {
       });
 
       const result = await client.chat(mockMessages, [], () => {});
-      expect(result).toBe('content');
+      expect(result.content).toBe('content');
     });
 
     it('ignores lines not starting with "data: "', async () => {
@@ -632,11 +739,10 @@ describe('LLMClient', () => {
       });
 
       const result = await client.chat(mockMessages, [], () => {});
-      expect(result).toBe('content');
+      expect(result.content).toBe('content');
     });
 
-    it('returns empty for non-OpenAI stream format', async () => {
-      // The current implementation only handles OpenAI stream format
+    it('returns empty content for non-OpenAI stream format', async () => {
       const streamData = `data: ${JSON.stringify({ content: [{ text: 'Anthropic stream' }] })}\ndata: [DONE]\n`;
 
       const mockReader = {
@@ -652,8 +758,78 @@ describe('LLMClient', () => {
       });
 
       const result = await client.chat(mockMessages, [], () => {});
-      // Non-OpenAI format returns empty string from extractStreamContent
-      expect(result).toBe('');
+      expect(result.content).toBe('');
+    });
+
+    it('extracts tool calls from stream', async () => {
+      // Simulate a streaming tool call: first chunk has the tool call id+name,
+      // second chunk has arguments, then finish_reason triggers completion
+      const streamData = [
+        `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'click', arguments: '' } }] } }] })}`,
+        `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '{"x":1}' } }] } }] })}`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}`,
+        'data: [DONE]',
+      ].join('\n') + '\n';
+
+      const mockReader = {
+        read: vi
+          .fn()
+          .mockResolvedValueOnce({ done: false, value: new TextEncoder().encode(streamData) })
+          .mockResolvedValueOnce({ done: true, value: undefined }),
+      };
+
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        body: { getReader: () => mockReader },
+      });
+
+      const result = await client.chat(mockMessages, mockTools, () => {});
+
+      expect(result.content).toBe('');
+      expect(result.toolCalls).toHaveLength(1);
+      expect(result.toolCalls[0].id).toBe('call_1');
+      expect(result.toolCalls[0].function.name).toBe('click');
+      expect(result.toolCalls[0].function.arguments).toBe('{"x":1}');
+    });
+  });
+
+  // ============================================
+  // Retry logic
+  // ============================================
+  describe('retry logic', () => {
+    it('retries on 429 then succeeds', async () => {
+      client.setRetryConfig({ maxRetries: 2, baseDelay: 1, maxDelay: 10 });
+
+      const successResponse = { choices: [{ message: { content: 'Success after retry' } }] };
+
+      fetchMock
+        .mockResolvedValueOnce({ ok: false, status: 429, text: async () => 'Rate limit exceeded' })
+        .mockResolvedValueOnce({ ok: true, json: async () => successResponse });
+
+      const result = await client.chat(mockMessages, []);
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(result.content).toBe('Success after retry');
+    });
+
+    it('retries on 500 then gives up', async () => {
+      client.setRetryConfig({ maxRetries: 1, baseDelay: 1, maxDelay: 10 });
+
+      fetchMock
+        .mockResolvedValueOnce({ ok: false, status: 500, text: async () => 'Internal Server Error' })
+        .mockResolvedValueOnce({ ok: false, status: 500, text: async () => 'Internal Server Error' });
+
+      await expect(client.chat(mockMessages, [])).rejects.toThrow('LLM API error: 500 - Internal Server Error');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not retry on 401', async () => {
+      client.setRetryConfig({ maxRetries: 3, baseDelay: 1, maxDelay: 10 });
+
+      fetchMock.mockResolvedValueOnce({ ok: false, status: 401, text: async () => 'Unauthorized' });
+
+      await expect(client.chat(mockMessages, [])).rejects.toThrow('LLM API error: 401 - Unauthorized');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
     });
   });
 });

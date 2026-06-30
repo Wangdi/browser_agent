@@ -2,10 +2,11 @@ import React from 'react';
 import { FloatingOrb } from './components/FloatingOrb';
 import { MiniPanel } from './components/MiniPanel';
 import { FullPanel } from './components/FullPanel';
+import { SettingsPanel } from './components/SettingsPanel';
 import { useAgent } from './hooks/useAgent';
 import { useStorage } from './hooks/useStorage';
 
-type PanelMode = 'hidden' | 'mini' | 'full';
+type PanelMode = 'hidden' | 'mini' | 'full' | 'settings';
 
 export const App: React.FC = () => {
   const { messages, state, sendMessage } = useAgent();
@@ -34,6 +35,10 @@ export const App: React.FC = () => {
 
   const handleExpand = () => {
     setPanelMode('full');
+  };
+
+  const handleOpenSettings = () => {
+    setPanelMode('settings');
   };
 
   const handleClose = () => {
@@ -74,9 +79,14 @@ export const App: React.FC = () => {
           state={state}
           onSubmit={handleSubmit}
           onClose={handleClose}
+          onOpenSettings={handleOpenSettings}
           position={adjustedPanelPosition}
           onDrag={setPanelPosition}
         />
+      )}
+
+      {panelMode === 'settings' && (
+        <SettingsPanel onClose={() => setPanelMode('full')} />
       )}
     </div>
   );

@@ -8,6 +8,7 @@ export interface Message {
   content: string;
   timestamp: number;
   toolCalls?: ToolCallData[];
+  toolCallId?: string; // Associates a tool result message with its tool call (OpenAI function calling)
 }
 
 export interface ToolCallData {

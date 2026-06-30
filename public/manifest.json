@@ -5,7 +5,9 @@
   "description": "AI-powered browser assistant for intelligent web interaction",
   "permissions": [
     "activeTab",
-    "storage"
+    "storage",
+    "scripting",
+    "tabs"
   ],
   "background": {
     "service_worker": "background.js",
