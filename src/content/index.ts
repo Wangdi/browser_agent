@@ -1,6 +1,6 @@
 import { PageExtractor } from './dom/extractor';
 import { DOMActionExecutor, type DOMAction } from './dom/actions';
-import { MessageType, createMessage, type BaseMessage } from '@/shared/messaging';
+import { MessageType, type BaseMessage } from '@/shared/messaging';
 
 const extractor = new PageExtractor();
 const actionExecutor = new DOMActionExecutor();
@@ -17,12 +17,12 @@ async function handleMessage(message: BaseMessage): Promise<unknown> {
   switch (message.type) {
     case MessageType.GET_PAGE_CONTEXT: {
       const content = extractor.extractFull();
-      return createMessage(MessageType.PAGE_CONTEXT, {
+      return {
         url: content.metadata.url,
         title: content.metadata.title,
         content: content.text,
         selection: content.selection,
-      });
+      };
     }
 
     case MessageType.EXECUTE_ACTION: {

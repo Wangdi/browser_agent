@@ -81,19 +81,37 @@ Use the provided tools when appropriate to help the user. Always respond helpful
 
   formatMessages(messages: Message[]): ChatCompletionMessage[] {
     return messages.map((m) => {
-      // Handle tool result messages
-      if (m.role === 'system' && m.content.startsWith('{"tool":')) {
+      // Tool result messages carry tool_call_id for OpenAI function calling
+      if (m.role === 'tool') {
         try {
           const parsed = JSON.parse(m.content);
           return {
             role: 'tool' as const,
             content: JSON.stringify(parsed.result),
             name: parsed.tool,
+            tool_call_id: m.toolCallId,
           };
         } catch {
-          return { role: m.role, content: m.content };
+          return { role: 'tool' as const, content: m.content, tool_call_id: m.toolCallId };
         }
       }
+
+      // Assistant messages with native tool calls need tool_calls in the payload
+      if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+        return {
+          role: 'assistant' as const,
+          content: m.content || '',
+          tool_calls: m.toolCalls.map((tc) => ({
+            id: tc.id,
+            type: 'function' as const,
+            function: {
+              name: tc.name,
+              arguments: JSON.stringify(tc.arguments),
+            },
+          })),
+        };
+      }
+
       return { role: m.role, content: m.content };
     });
   }
@@ -272,12 +290,15 @@ Use the provided tools when appropriate to help the user. Always respond helpful
               onStream(result.content);
             }
 
-            if (result.toolCall) {
-              currentToolCall = result.toolCall;
-            }
-
+            // Handle completed tool call before setting new one,
+            // since a new tool call may start in the same chunk
             if (result.completedToolCall) {
               toolCalls.push(result.completedToolCall);
+            }
+
+            if (result.toolCall) {
+              currentToolCall = result.toolCall;
+            } else if (result.completedToolCall) {
               currentToolCall = null;
             }
           } catch {
@@ -406,7 +427,18 @@ Use the provided tools when appropriate to help the user. Always respond helpful
       if (choice.delta?.tool_calls) {
         for (const tc of choice.delta.tool_calls) {
           if (tc.id) {
-            // New tool call
+            // New tool call — if one is already in progress, complete it first
+            if (currentToolCall && currentToolCall.id !== tc.id) {
+              return {
+                content: '',
+                toolCall: {
+                  id: tc.id,
+                  type: tc.type || 'function',
+                  function: { name: tc.function?.name || '', arguments: tc.function?.arguments || '' },
+                },
+                completedToolCall: currentToolCall as ToolCall,
+              };
+            }
             currentToolCall = {
               id: tc.id,
               type: tc.type || 'function',
@@ -417,22 +449,24 @@ Use the provided tools when appropriate to help the user. Always respond helpful
             currentToolCall.function!.arguments += tc.function.arguments;
           }
         }
+      }
 
-        // Check if tool call is complete
-        if (choice.finish_reason === 'tool_calls' && currentToolCall) {
-          return {
-            content: '',
-            toolCall: null,
-            completedToolCall: currentToolCall as ToolCall,
-          };
-        }
+      // Check if tool call is complete (finish_reason may arrive in a separate chunk)
+      if (choice.finish_reason === 'tool_calls' && currentToolCall) {
+        return {
+          content: '',
+          toolCall: null,
+          completedToolCall: currentToolCall as ToolCall,
+        };
+      }
 
+      if (choice.delta?.tool_calls) {
         return { content: '', toolCall: currentToolCall, completedToolCall: null };
       }
 
       return {
         content: choice.delta?.content || '',
-        toolCall: null,
+        toolCall: currentToolCall,
         completedToolCall: null,
       };
     }

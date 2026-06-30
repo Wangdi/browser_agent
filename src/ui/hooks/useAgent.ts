@@ -25,21 +25,21 @@ export function useAgent(): UseAgentResult {
       switch (message.type) {
         case MessageType.AGENT_RESPONSE: {
           const payload = message.payload as AgentResponsePayload;
-          // Update or add message
+          // Group streaming chunks by messageId; create new bubble on first chunk
           setMessages((prev) => {
-            const existing = prev.find((m) => m.id === payload.conversationId);
+            const existing = prev.find((m) => m.id === payload.messageId);
             if (existing) {
               return prev.map((m) =>
-                m.id === payload.conversationId
-                  ? { ...m, content: payload.content }
+                m.id === payload.messageId
+                  ? { ...m, content: payload.content, role: payload.role }
                   : m
               );
             }
             return [
               ...prev,
               {
-                id: payload.conversationId,
-                role: 'assistant' as const,
+                id: payload.messageId,
+                role: payload.role,
                 content: payload.content,
                 timestamp: Date.now(),
               },

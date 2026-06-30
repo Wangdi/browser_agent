@@ -1,4 +1,5 @@
-import type { AgentState, Message, ToolCallData } from '@/shared/types';
+import type { AgentState, Message, PageContext } from '@/shared/types';
+import { MessageType, createMessage, type PageContextPayload } from '@/shared/messaging';
 import { LLMClient } from '../api/llm-client';
 import { globalToolRegistry } from '../tools/registry';
 import { ToolExecutor } from './executor';
@@ -50,6 +51,10 @@ export class AgentLoop {
 
   onToolCall(callback: (toolName: string, params: Record<string, unknown>) => void): void {
     this.callbacks.onToolCall = callback;
+  }
+
+  setRetryConfig(config: { maxRetries?: number; baseDelay?: number; maxDelay?: number }): void {
+    this.llmClient.setRetryConfig(config);
   }
 
   private setState(newState: AgentState): void {
@@ -131,8 +136,6 @@ export class AgentLoop {
         this.setState('acting');
 
         // Execute all tool calls
-        const toolResults: ToolCallData[] = [];
-
         for (const tc of response.toolCalls) {
           const toolName = tc.function.name;
           const params = JSON.parse(tc.function.arguments);
@@ -141,22 +144,16 @@ export class AgentLoop {
 
           const result = await this.executor.execute(toolName, params);
 
-          toolResults.push({
-            id: tc.id,
-            name: toolName,
-            arguments: params,
-            result: result.data,
-          });
-
           // Add tool result as system message
           const toolMessage: Message = {
             id: this.generateId(),
             role: 'tool',
             content: JSON.stringify({
               tool: toolName,
-              result: result.success ? result.data : { error: result.error },
+              result: result,
             }),
             timestamp: Date.now(),
+            toolCallId: tc.id,
           };
           this.messages.push(toolMessage);
           this.callbacks.onMessage?.(toolMessage);
