@@ -83,6 +83,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tool call parsing reliability issues
 - Rate limiting handling
 - Stream parsing for tool calls
+- `formatMessages()` now correctly handles `role: 'tool'` messages with `tool_call_id`
+- `extractStreamContent()` now checks `finish_reason` independently of `delta.tool_calls`
+- Streaming multiple tool calls no longer loses the first call
+- Background service worker filters messages correctly (assistant/tool only)
+- Content script returns raw page context instead of wrapped BaseMessage
+- Manifest now includes `scripting` and `tabs` permissions required by action tools
+- Dead `toolResults` array removed from agent loop
+
+### Added (continued)
+- **Page Context Injection** - Agent loop fetches page context before processing
+  - URL, title, content, and text selection sent as system message
+  - Content truncated to 8000 chars to avoid token limits
+  - Graceful fallback when content script is unavailable
+
+- **Settings Panel** - UI for LLM configuration
+  - Provider selection (OpenAI, Anthropic, Google, Custom)
+  - API key, model, and custom endpoint fields
+  - Persists to chrome.storage.local
+  - Accessible from FullPanel header
 
 ---
 
