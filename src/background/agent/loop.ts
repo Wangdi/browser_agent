@@ -66,6 +66,18 @@ export class AgentLoop {
     this.currentConversationId = conversationId || this.generateConversationId();
     this.abortController = new AbortController();
 
+    // Fetch page context so the LLM can interact with the current page
+    const pageContext = await this.fetchPageContext();
+    if (pageContext) {
+      const contextMessage: Message = {
+        id: this.generateId(),
+        role: 'system',
+        content: this.formatPageContext(pageContext),
+        timestamp: Date.now(),
+      };
+      this.messages.push(contextMessage);
+    }
+
     // Add user message
     const userMessage: Message = {
       id: this.generateId(),
@@ -78,6 +90,51 @@ export class AgentLoop {
 
     // Process loop
     return this.processLoop(0);
+  }
+
+  private async fetchPageContext(): Promise<PageContext | null> {
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab?.id) return null;
+
+      const message = createMessage(MessageType.GET_PAGE_CONTEXT, {});
+      const response = await chrome.tabs.sendMessage(tab.id, message);
+      const payload = response as PageContextPayload;
+
+      if (!payload?.url) return null;
+
+      return {
+        url: payload.url,
+        title: payload.title,
+        content: payload.content,
+        selection: payload.selection,
+      };
+    } catch {
+      // Content script may not be loaded (e.g. chrome:// pages, PDF viewer)
+      return null;
+    }
+  }
+
+  private formatPageContext(ctx: PageContext): string {
+    const parts: string[] = [
+      'Current page context:',
+      `URL: ${ctx.url}`,
+      `Title: ${ctx.title}`,
+    ];
+
+    if (ctx.selection) {
+      parts.push(`Selected text: ${ctx.selection}`);
+    }
+
+    // Truncate page content to avoid exceeding token limits
+    const maxContentLength = 8000;
+    const content = ctx.content.length > maxContentLength
+      ? ctx.content.slice(0, maxContentLength) + '... [truncated]'
+      : ctx.content;
+    parts.push(`Page content:
+${content}`);
+
+    return parts.join('\n');
   }
 
   stop(): void {
