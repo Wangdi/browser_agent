@@ -13,7 +13,7 @@ describe('AgentLoop', () => {
     model: 'gpt-4o-mini',
   };
 
-  // Helper to create streaming response
+  // Helper: create a streaming text response (all requests from loop are streaming)
   const createStreamResponse = (chunks: string[]) => {
     const streamData = chunks
       .map((c) => `data: ${JSON.stringify({ choices: [{ delta: { content: c } }] })}`)
@@ -32,12 +32,51 @@ describe('AgentLoop', () => {
     };
   };
 
-  // Helper to create error response
+  // Helper: create a streaming response with native tool calls
+  const createToolCallStreamResponse = (toolCalls: Array<{ id: string; name: string; args: Record<string, unknown> }>) => {
+    const lines: string[] = [];
+    for (const tc of toolCalls) {
+      // First chunk: tool call id + name
+      lines.push(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: tc.id, type: 'function', function: { name: tc.name, arguments: '' } }] } }] })}`);
+      // Second chunk: arguments
+      lines.push(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: JSON.stringify(tc.args) } }] } }] })}`);
+    }
+    // Finish
+    lines.push(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] })}`);
+    lines.push('data: [DONE]');
+    const streamData = lines.join('\n') + '\n';
+
+    return {
+      ok: true,
+      body: {
+        getReader: () => ({
+          read: vi
+            .fn()
+            .mockResolvedValueOnce({ done: false, value: new TextEncoder().encode(streamData) })
+            .mockResolvedValueOnce({ done: true, value: undefined }),
+        }),
+      },
+    };
+  };
+
+  // Helper: create an error response
   const createErrorResponse = (status: number, message: string) => ({
     ok: false,
     status,
     text: async () => message,
   });
+
+  // Mock chrome.tabs and chrome.runtime for page context fetching
+  const mockChrome = {
+    tabs: {
+      query: vi.fn().mockResolvedValue([{ id: 1 }]),
+      sendMessage: vi.fn().mockResolvedValue(null),
+    },
+    runtime: {
+      onMessage: { addListener: vi.fn(), removeListener: vi.fn() },
+    },
+  };
+  global.chrome = mockChrome as unknown as typeof chrome;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -46,7 +85,13 @@ describe('AgentLoop', () => {
     fetchMock = vi.fn();
     global.fetch = fetchMock as typeof fetch;
 
+    // Reset tab mocks to return null (no page context) by default
+    mockChrome.tabs.query.mockResolvedValue([{ id: 1 }]);
+    mockChrome.tabs.sendMessage.mockResolvedValue(null);
+
     agentLoop = new AgentLoop(mockLLMConfig);
+    // Disable retries so error tests are fast and predictable
+    agentLoop.setRetryConfig({ maxRetries: 0 });
   });
 
   afterEach(() => {
@@ -119,7 +164,6 @@ describe('AgentLoop', () => {
       const states: string[] = [];
       agentLoop.onStateChange((state) => states.push(state));
 
-      // Register a tool
       const mockTool: Tool = {
         name: 'test_tool',
         description: 'A test tool',
@@ -128,9 +172,10 @@ describe('AgentLoop', () => {
       };
       globalToolRegistry.register(mockTool);
 
-      // First response has tool call, second response is final
       fetchMock
-        .mockResolvedValueOnce(createStreamResponse(['{"tool": "test_tool", "params": {"arg": "value"}}']))
+        .mockResolvedValueOnce(createToolCallStreamResponse([
+          { id: 'call_1', name: 'test_tool', args: { arg: 'value' } },
+        ]))
         .mockResolvedValueOnce(createStreamResponse(['Done!']));
 
       await agentLoop.start('Use tool');
@@ -166,17 +211,17 @@ describe('AgentLoop', () => {
       globalToolRegistry.register(mockTool);
 
       fetchMock
-        .mockResolvedValueOnce(createStreamResponse(['{"tool": "failing_tool", "params": {"x": 1}}']))
+        .mockResolvedValueOnce(createToolCallStreamResponse([
+          { id: 'call_1', name: 'failing_tool', args: { x: 1 } },
+        ]))
         .mockResolvedValueOnce(createStreamResponse(['I encountered an error but continued']));
 
       const result = await agentLoop.start('Use failing tool');
 
-      // Executor catches errors, so loop continues normally
       expect(states).toContain('thinking');
       expect(states).toContain('acting');
       expect(states[states.length - 1]).toBe('idle');
       expect(result.success).toBe(true);
-      // Tool result should be in messages
       expect(result.messages.length).toBeGreaterThan(2);
     });
   });
@@ -189,152 +234,17 @@ describe('AgentLoop', () => {
 
     it('aborts ongoing request when stopped', async () => {
       fetchMock.mockImplementation(async () => {
-        // Simulate slow request
         await new Promise((resolve) => setTimeout(resolve, 500));
         return createStreamResponse(['Response']);
       });
 
       void agentLoop.start('Hello');
 
-      // Wait a tick for processing to start
       await new Promise((resolve) => setTimeout(resolve, 10));
 
       agentLoop.stop();
 
-      // The abort should have been triggered
       expect(agentLoop.getState()).toBe('idle');
-    });
-  });
-
-  describe('parseToolCalls', () => {
-    it('parses valid JSON tool calls', async () => {
-      const mockTool: Tool = {
-        name: 'click',
-        description: 'Click element',
-        parameters: { type: 'object' },
-        execute: vi.fn().mockResolvedValue({ success: true }),
-      };
-      globalToolRegistry.register(mockTool);
-
-      fetchMock
-        .mockResolvedValueOnce(createStreamResponse(['{"tool": "click", "params": {"selector": "#button"}}']))
-        .mockResolvedValueOnce(createStreamResponse(['Clicked!']));
-
-      await agentLoop.start('Click the button');
-
-      expect(mockTool.execute).toHaveBeenCalledWith({ selector: '#button' });
-    });
-
-    it('parses multiple tool calls in single response', async () => {
-      const clickTool: Tool = {
-        name: 'click',
-        description: 'Click element',
-        parameters: { type: 'object' },
-        execute: vi.fn().mockResolvedValue({ success: true }),
-      };
-      const typeTool: Tool = {
-        name: 'type',
-        description: 'Type text',
-        parameters: { type: 'object' },
-        execute: vi.fn().mockResolvedValue({ success: true }),
-      };
-      globalToolRegistry.register(clickTool);
-      globalToolRegistry.register(typeTool);
-
-      fetchMock
-        .mockResolvedValueOnce(createStreamResponse([
-          '{"tool": "click", "params": {"selector": "#input"}} {"tool": "type", "params": {"text": "hello"}}'
-        ]))
-        .mockResolvedValueOnce(createStreamResponse(['Done!']));
-
-      await agentLoop.start('Click and type');
-
-      expect(clickTool.execute).toHaveBeenCalledWith({ selector: '#input' });
-      expect(typeTool.execute).toHaveBeenCalledWith({ text: 'hello' });
-    });
-
-    it('skips invalid JSON tool calls', async () => {
-      const mockTool: Tool = {
-        name: 'click',
-        description: 'Click element',
-        parameters: { type: 'object' },
-        execute: vi.fn().mockResolvedValue({ success: true }),
-      };
-      globalToolRegistry.register(mockTool);
-
-      // Invalid JSON in params, but valid tool call after
-      fetchMock
-        .mockResolvedValueOnce(createStreamResponse([
-          '{"tool": "click", "params": {invalid}} {"tool": "click", "params": {"selector": "#btn"}}'
-        ]))
-        .mockResolvedValueOnce(createStreamResponse(['Done!']));
-
-      await agentLoop.start('Test');
-
-      // Only the valid call should have been executed
-      expect(mockTool.execute).toHaveBeenCalledTimes(1);
-      expect(mockTool.execute).toHaveBeenCalledWith({ selector: '#btn' });
-    });
-
-    it('returns empty array when no tool calls in response', async () => {
-      fetchMock.mockResolvedValueOnce(createStreamResponse(['Just a regular response without tools']));
-
-      const result = await agentLoop.start('Hello');
-
-      expect(result.success).toBe(true);
-      expect(result.messages).toHaveLength(2);
-    });
-
-    it('handles malformed JSON patterns gracefully', async () => {
-      fetchMock.mockResolvedValueOnce(createStreamResponse([
-        'Here is some text {"tool": "broken" and then more text'
-      ]));
-
-      const result = await agentLoop.start('Hello');
-
-      // Should not throw, just return normally
-      expect(result.success).toBe(true);
-    });
-
-    it('parses flat params object', async () => {
-      const mockTool: Tool = {
-        name: 'navigate',
-        description: 'Navigate',
-        parameters: { type: 'object' },
-        execute: vi.fn().mockResolvedValue({ success: true }),
-      };
-      globalToolRegistry.register(mockTool);
-
-      // Note: Current regex only supports single-level params (no nested objects)
-      fetchMock
-        .mockResolvedValueOnce(createStreamResponse(['{"tool": "navigate", "params": {"url": "https://example.com", "timeout": 5000}}']))
-        .mockResolvedValueOnce(createStreamResponse(['Navigated!']));
-
-      await agentLoop.start('Navigate');
-
-      expect(mockTool.execute).toHaveBeenCalledWith({ url: 'https://example.com', timeout: 5000 });
-    });
-
-    it('does NOT parse tool calls with empty params due to regex limitation', async () => {
-      // KNOWN BUG: The regex uses [^}]+ which requires at least one character in params
-      // This test documents the bug - empty params {} are not matched
-      const mockTool: Tool = {
-        name: 'scrape',
-        description: 'Scrape page',
-        parameters: { type: 'object' },
-        execute: vi.fn().mockResolvedValue({ success: true, data: 'result' }),
-      };
-      globalToolRegistry.register(mockTool);
-
-      // Empty params {} won't match due to regex bug
-      fetchMock.mockResolvedValueOnce(createStreamResponse(['{"tool": "scrape", "params": {}}']));
-
-      const result = await agentLoop.start('Scrape');
-
-      // Tool is NOT executed because regex doesn't match empty params
-      expect(mockTool.execute).not.toHaveBeenCalled();
-      // Response is treated as regular message
-      expect(result.messages).toHaveLength(2);
     });
   });
 
@@ -348,18 +258,25 @@ describe('AgentLoop', () => {
       };
       globalToolRegistry.register(mockTool);
 
-      // Use non-empty params
       fetchMock
-        .mockResolvedValueOnce(createStreamResponse(['{"tool": "scrape", "params": {"selector": "body"}}']))
+        .mockResolvedValueOnce(createToolCallStreamResponse([
+          { id: 'call_1', name: 'scrape', args: { selector: 'body' } },
+        ]))
         .mockResolvedValueOnce(createStreamResponse(['I found the page title: Page Title']));
 
       const result = await agentLoop.start('Scrape the page');
 
-      expect(result.messages).toHaveLength(4); // user, assistant (tool call), system (tool result), assistant (final)
-      expect(result.messages[2].role).toBe('system');
+      // user, assistant(tool call), tool(result), assistant(final)
+      expect(result.messages).toHaveLength(4);
+      expect(result.messages[0].role).toBe('user');
+      expect(result.messages[1].role).toBe('assistant');
+      expect(result.messages[1].toolCalls).toBeDefined();
+      expect(result.messages[2].role).toBe('tool');
+      expect(result.messages[2].toolCallId).toBe('call_1');
       const toolResult = JSON.parse(result.messages[2].content);
       expect(toolResult.tool).toBe('scrape');
-      expect(toolResult.result).toEqual({ success: true, data: { title: 'Page Title' } });
+      expect(toolResult.result.success).toBe(true);
+      expect(toolResult.result.data).toEqual({ title: 'Page Title' });
     });
 
     it('continues loop after tool execution', async () => {
@@ -372,7 +289,9 @@ describe('AgentLoop', () => {
       globalToolRegistry.register(mockTool);
 
       fetchMock
-        .mockResolvedValueOnce(createStreamResponse(['{"tool": "navigate", "params": {"url": "https://example.com"}}']))
+        .mockResolvedValueOnce(createToolCallStreamResponse([
+          { id: 'call_1', name: 'navigate', args: { url: 'https://example.com' } },
+        ]))
         .mockResolvedValueOnce(createStreamResponse(['Navigation complete!']));
 
       const result = await agentLoop.start('Go to example.com');
@@ -394,7 +313,9 @@ describe('AgentLoop', () => {
       agentLoop.onToolCall(onToolCall);
 
       fetchMock
-        .mockResolvedValueOnce(createStreamResponse(['{"tool": "click", "params": {"x": 100, "y": 200}}']))
+        .mockResolvedValueOnce(createToolCallStreamResponse([
+          { id: 'call_1', name: 'click', args: { x: 100, y: 200 } },
+        ]))
         .mockResolvedValueOnce(createStreamResponse(['Done!']));
 
       await agentLoop.start('Click');
@@ -412,17 +333,49 @@ describe('AgentLoop', () => {
       globalToolRegistry.register(mockTool);
 
       fetchMock
-        .mockResolvedValueOnce(createStreamResponse(['{"tool": "failing_tool", "params": {"action": "test"}}']))
+        .mockResolvedValueOnce(createToolCallStreamResponse([
+          { id: 'call_1', name: 'failing_tool', args: { action: 'test' } },
+        ]))
         .mockResolvedValueOnce(createStreamResponse(['I see the tool failed']));
 
       const result = await agentLoop.start('Use failing tool');
 
-      // Tool error is captured in result, not thrown
-      const toolMessage = result.messages.find((m) => m.role === 'system');
+      const toolMessage = result.messages.find((m) => m.role === 'tool');
       expect(toolMessage).toBeDefined();
       const toolResult = JSON.parse(toolMessage!.content);
       expect(toolResult.result.success).toBe(false);
       expect(toolResult.result.error).toBe('Something went wrong');
+    });
+
+    it('executes multiple tool calls from single response', async () => {
+      const clickTool: Tool = {
+        name: 'click',
+        description: 'Click element',
+        parameters: { type: 'object' },
+        execute: vi.fn().mockResolvedValue({ success: true }),
+      };
+      const typeTool: Tool = {
+        name: 'type',
+        description: 'Type text',
+        parameters: { type: 'object' },
+        execute: vi.fn().mockResolvedValue({ success: true }),
+      };
+      globalToolRegistry.register(clickTool);
+      globalToolRegistry.register(typeTool);
+
+      fetchMock
+        .mockResolvedValueOnce(createToolCallStreamResponse([
+          { id: 'call_1', name: 'click', args: { selector: '#input' } },
+          { id: 'call_2', name: 'type', args: { text: 'hello' } },
+        ]))
+        .mockResolvedValueOnce(createStreamResponse(['Done!']));
+
+      const result = await agentLoop.start('Click and type');
+
+      expect(clickTool.execute).toHaveBeenCalledWith({ selector: '#input' });
+      expect(typeTool.execute).toHaveBeenCalledWith({ text: 'hello' });
+      // user, assistant(2 tool calls), tool(result1), tool(result2), assistant(final)
+      expect(result.messages).toHaveLength(5);
     });
   });
 
@@ -432,12 +385,10 @@ describe('AgentLoop', () => {
       const onMessage = vi.fn((msg: Message) => messages.push(msg));
       agentLoop.onMessage(onMessage);
 
-      // Simulate streaming with multiple chunks
       fetchMock.mockResolvedValueOnce(createStreamResponse(['Hello', ' there', '!']));
 
       await agentLoop.start('Hi');
 
-      // Should have updates for: user message, assistant message (multiple times during streaming)
       expect(onMessage).toHaveBeenCalled();
       const assistantMessages = messages.filter((m) => m.role === 'assistant');
       expect(assistantMessages.length).toBeGreaterThan(1);
@@ -451,12 +402,10 @@ describe('AgentLoop', () => {
         }
       });
 
-      // Each chunk is sent separately in the stream
       fetchMock.mockResolvedValueOnce(createStreamResponse(['Part1 ', 'Part2 ', 'Part3']));
 
       await agentLoop.start('Stream test');
 
-      // Check content accumulation - streaming sends incremental chunks
       const lastMessage = assistantMessages[assistantMessages.length - 1];
       expect(lastMessage.content).toBe('Part1 Part2 Part3');
     });
@@ -482,7 +431,9 @@ describe('AgentLoop', () => {
       globalToolRegistry.register(mockTool);
 
       fetchMock
-        .mockResolvedValueOnce(createStreamResponse(['{"tool": "action", "params": {"type": "test"}}']))
+        .mockResolvedValueOnce(createToolCallStreamResponse([
+          { id: 'call_1', name: 'action', args: { type: 'test' } },
+        ]))
         .mockResolvedValueOnce(createStreamResponse(['']));
 
       const result = await agentLoop.start('Do something');
@@ -508,8 +459,12 @@ describe('AgentLoop', () => {
       globalToolRegistry.register(tool2);
 
       fetchMock
-        .mockResolvedValueOnce(createStreamResponse(['{"tool": "step1", "params": {"step": 1}}']))
-        .mockResolvedValueOnce(createStreamResponse(['{"tool": "step2", "params": {"step": 2}}']))
+        .mockResolvedValueOnce(createToolCallStreamResponse([
+          { id: 'call_1', name: 'step1', args: { step: 1 } },
+        ]))
+        .mockResolvedValueOnce(createToolCallStreamResponse([
+          { id: 'call_2', name: 'step2', args: { step: 2 } },
+        ]))
         .mockResolvedValueOnce(createStreamResponse(['All done!']));
 
       const result = await agentLoop.start('Do steps');
@@ -517,7 +472,8 @@ describe('AgentLoop', () => {
       expect(fetchMock).toHaveBeenCalledTimes(3);
       expect(tool1.execute).toHaveBeenCalled();
       expect(tool2.execute).toHaveBeenCalled();
-      expect(result.messages.length).toBe(6); // user, asst(tool1), sys(result1), asst(tool2), sys(result2), asst(final)
+      // user, asst(tool1), tool(result1), asst(tool2), tool(result2), asst(final)
+      expect(result.messages).toHaveLength(6);
     });
 
     it('persists conversation ID across multiple starts', async () => {
@@ -526,9 +482,27 @@ describe('AgentLoop', () => {
       await agentLoop.start('First message');
       const conversationId = agentLoop.getConversationId();
 
-      // Note: Current implementation resets messages but keeps conversationId
-      // This tests the current behavior
       expect(conversationId).not.toBeNull();
+    });
+
+    it('reaches max tool rounds limit', async () => {
+      const mockTool: Tool = {
+        name: 'loop_tool',
+        description: 'Loops forever',
+        parameters: { type: 'object' },
+        execute: vi.fn().mockResolvedValue({ success: true }),
+      };
+      globalToolRegistry.register(mockTool);
+
+      // Every response returns a tool call — never terminates
+      fetchMock.mockResolvedValue(
+        createToolCallStreamResponse([{ id: 'call_1', name: 'loop_tool', args: {} }])
+      );
+
+      const result = await agentLoop.start('Loop forever');
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('Maximum tool rounds');
     });
   });
 
@@ -559,7 +533,8 @@ describe('AgentLoop', () => {
 
       const result = await agentLoop.start('Hello');
 
-      expect(result.messages).toHaveLength(1);
+      // user message + error system message
+      expect(result.messages).toHaveLength(2);
       expect(result.messages[0].role).toBe('user');
     });
 
@@ -567,15 +542,16 @@ describe('AgentLoop', () => {
       // Don't register any tool
 
       fetchMock
-        .mockResolvedValueOnce(createStreamResponse(['{"tool": "nonexistent", "params": {"x": 1}}']))
+        .mockResolvedValueOnce(createToolCallStreamResponse([
+          { id: 'call_1', name: 'nonexistent', args: { x: 1 } },
+        ]))
         .mockResolvedValueOnce(createStreamResponse(['I see the tool was not found']));
 
       const result = await agentLoop.start('Use nonexistent tool');
 
-      // Executor catches "not found" and returns error result, loop continues
-      expect(result.success).toBe(true); // Loop completes successfully
-      // Tool error should be in the system message
-      const toolMessage = result.messages.find((m) => m.role === 'system');
+      // ToolExecutor catches "not found" and returns error result, loop continues
+      expect(result.success).toBe(true);
+      const toolMessage = result.messages.find((m) => m.role === 'tool');
       expect(toolMessage).toBeDefined();
       const toolResult = JSON.parse(toolMessage!.content);
       expect(toolResult.result.success).toBe(false);

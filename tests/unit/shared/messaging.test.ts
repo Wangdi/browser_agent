@@ -15,6 +15,8 @@ describe('messaging', () => {
       const msg = createMessage(MessageType.AGENT_RESPONSE, {
         content: 'Hi there',
         conversationId: 'conv-1',
+        messageId: 'msg-1',
+        role: 'assistant' as const,
         done: true
       });
       expect(msg.type).toBe(MessageType.AGENT_RESPONSE);
