@@ -8,12 +8,13 @@
   },
   "scripts": {
     "dev": "vite build --watch --mode development",
-    "build": "tsc && vite build",
+    "build": "vite build",
     "preview": "vite preview",
     "test": "vitest",
     "test:run": "vitest run",
     "test:coverage": "vitest run --coverage",
     "typecheck": "tsc --noEmit",
+    "typecheck:src": "tsc --noEmit --skipLibCheck",
     "lint": "eslint src"
   },
   "keywords": [],

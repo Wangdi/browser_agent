@@ -2,19 +2,53 @@ import type { LLMConfig, Message } from '@/shared/types';
 import type { ToolDefinition } from '../tools/types';
 
 interface ChatCompletionMessage {
-  role: 'system' | 'user' | 'assistant';
+  role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  name?: string;
+  tool_call_id?: string;
+  tool_calls?: ToolCall[];
+}
+
+interface ToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
 }
 
 interface ChatCompletionRequest {
   model: string;
   messages: ChatCompletionMessage[];
-  tools?: ToolDefinition[];
+  tools?: Array<{
+    type: 'function';
+    function: {
+      name: string;
+      description: string;
+      parameters: Record<string, unknown>;
+    };
+  }>;
   stream?: boolean;
+  max_tokens?: number;
+  temperature?: number;
 }
+
+interface RetryConfig {
+  maxRetries: number;
+  baseDelay: number;
+  maxDelay: number;
+}
+
+const DEFAULT_RETRY_CONFIG: RetryConfig = {
+  maxRetries: 3,
+  baseDelay: 1000,
+  maxDelay: 10000,
+};
 
 export class LLMClient {
   private config: LLMConfig;
+  private retryConfig: RetryConfig = DEFAULT_RETRY_CONFIG;
 
   constructor(config: LLMConfig) {
     this.config = config;
@@ -28,6 +62,10 @@ export class LLMClient {
     this.config = { ...this.config, ...config };
   }
 
+  setRetryConfig(config: Partial<RetryConfig>): void {
+    this.retryConfig = { ...this.retryConfig, ...config };
+  }
+
   buildSystemPrompt(tools: ToolDefinition[]): string {
     const toolDescriptions = tools
       .map((t) => `- ${t.name}: ${t.description}`)
@@ -38,16 +76,43 @@ export class LLMClient {
 Available tools:
 ${toolDescriptions}
 
-When you need to use a tool, respond with a JSON object in this format:
-{"tool": "tool_name", "params": {...}}
-
-Otherwise, respond normally to help the user.`;
+Use the provided tools when appropriate to help the user. Always respond helpfully and accurately.`;
   }
 
   formatMessages(messages: Message[]): ChatCompletionMessage[] {
-    return messages.map((m) => ({
-      role: m.role,
-      content: m.content,
+    return messages.map((m) => {
+      // Handle tool result messages
+      if (m.role === 'system' && m.content.startsWith('{"tool":')) {
+        try {
+          const parsed = JSON.parse(m.content);
+          return {
+            role: 'tool' as const,
+            content: JSON.stringify(parsed.result),
+            name: parsed.tool,
+          };
+        } catch {
+          return { role: m.role, content: m.content };
+        }
+      }
+      return { role: m.role, content: m.content };
+    });
+  }
+
+  formatToolsForOpenAI(tools: ToolDefinition[]): Array<{
+    type: 'function';
+    function: {
+      name: string;
+      description: string;
+      parameters: Record<string, unknown>;
+    };
+  }> {
+    return tools.map((tool) => ({
+      type: 'function' as const,
+      function: {
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters as Record<string, unknown>,
+      },
     }));
   }
 
@@ -55,7 +120,7 @@ Otherwise, respond normally to help the user.`;
     messages: Message[],
     tools: ToolDefinition[],
     onStream?: (chunk: string) => void
-  ): Promise<string> {
+  ): Promise<{ content: string; toolCalls: ToolCall[] }> {
     const systemPrompt = this.buildSystemPrompt(tools);
     const formattedMessages = [
       { role: 'system' as const, content: systemPrompt },
@@ -65,22 +130,82 @@ Otherwise, respond normally to help the user.`;
     const request: ChatCompletionRequest = {
       model: this.config.model,
       messages: formattedMessages,
-      tools: tools.length > 0 ? tools : undefined,
-      stream: !!onStream,
+      max_tokens: 4096,
+      temperature: 0.7,
     };
 
-    const response = await this.makeRequest(request, onStream);
-    return response;
+    // Use native function calling for OpenAI-compatible APIs
+    if (this.config.provider === 'openai' || this.config.provider === 'custom') {
+      request.tools = tools.length > 0 ? this.formatToolsForOpenAI(tools) : undefined;
+    }
+
+    if (onStream) {
+      request.stream = true;
+    }
+
+    return this.makeRequestWithRetry(request, onStream);
+  }
+
+  private async makeRequestWithRetry(
+    request: ChatCompletionRequest,
+    onStream?: (chunk: string) => void,
+    attempt: number = 0
+  ): Promise<{ content: string; toolCalls: ToolCall[] }> {
+    try {
+      return await this.makeRequest(request, onStream);
+    } catch (error) {
+      const isRetryable = this.isRetryableError(error);
+      const shouldRetry = attempt < this.retryConfig.maxRetries && isRetryable;
+
+      if (shouldRetry) {
+        const delay = this.calculateDelay(attempt);
+        await this.sleep(delay);
+        return this.makeRequestWithRetry(request, onStream, attempt + 1);
+      }
+
+      throw error;
+    }
+  }
+
+  private isRetryableError(error: unknown): boolean {
+    if (error instanceof Error) {
+      const message = error.message.toLowerCase();
+      // Retry on rate limits, server errors, and network issues
+      return (
+        message.includes('429') ||
+        message.includes('500') ||
+        message.includes('502') ||
+        message.includes('503') ||
+        message.includes('504') ||
+        message.includes('network') ||
+        message.includes('timeout')
+      );
+    }
+    return false;
+  }
+
+  private calculateDelay(attempt: number): number {
+    // Exponential backoff with jitter
+    const delay = Math.min(
+      this.retryConfig.baseDelay * Math.pow(2, attempt),
+      this.retryConfig.maxDelay
+    );
+    const jitter = Math.random() * 0.1 * delay;
+    return Math.floor(delay + jitter);
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
   private async makeRequest(
     request: ChatCompletionRequest,
     onStream?: (chunk: string) => void
-  ): Promise<string> {
+  ): Promise<{ content: string; toolCalls: ToolCall[] }> {
     const endpoint = this.getEndpoint();
     const headers = this.getHeaders();
 
-    if (onStream) {
+    if (onStream && request.stream) {
       return this.streamRequest(endpoint, headers, request, onStream);
     }
 
@@ -104,7 +229,7 @@ Otherwise, respond normally to help the user.`;
     headers: Record<string, string>,
     request: ChatCompletionRequest,
     onStream: (chunk: string) => void
-  ): Promise<string> {
+  ): Promise<{ content: string; toolCalls: ToolCall[] }> {
     const response = await fetch(endpoint, {
       method: 'POST',
       headers,
@@ -123,6 +248,8 @@ Otherwise, respond normally to help the user.`;
 
     const decoder = new TextDecoder();
     let fullContent = '';
+    const toolCalls: ToolCall[] = [];
+    let currentToolCall: Partial<ToolCall> | null = null;
 
     while (true) {
       const { done, value } = await reader.read();
@@ -138,10 +265,20 @@ Otherwise, respond normally to help the user.`;
 
           try {
             const parsed = JSON.parse(data);
-            const content = this.extractStreamContent(parsed);
-            if (content) {
-              fullContent += content;
-              onStream(content);
+            const result = this.extractStreamContent(parsed, currentToolCall);
+
+            if (result.content) {
+              fullContent += result.content;
+              onStream(result.content);
+            }
+
+            if (result.toolCall) {
+              currentToolCall = result.toolCall;
+            }
+
+            if (result.completedToolCall) {
+              toolCalls.push(result.completedToolCall);
+              currentToolCall = null;
             }
           } catch {
             // Skip invalid JSON
@@ -150,10 +287,15 @@ Otherwise, respond normally to help the user.`;
       }
     }
 
-    return fullContent;
+    return { content: fullContent, toolCalls };
   }
 
   private getEndpoint(): string {
+    // Custom endpoint takes precedence
+    if (this.config.provider === 'custom' && this.config.endpoint) {
+      return this.config.endpoint;
+    }
+
     switch (this.config.provider) {
       case 'openai':
         return 'https://api.openai.com/v1/chat/completions';
@@ -161,6 +303,8 @@ Otherwise, respond normally to help the user.`;
         return 'https://api.anthropic.com/v1/messages';
       case 'google':
         return `https://generativelanguage.googleapis.com/v1/models/${this.config.model}:generateContent`;
+      case 'custom':
+        return this.config.endpoint || 'http://localhost:11434/v1/chat/completions';
       default:
         throw new Error(`Unknown provider: ${this.config.provider}`);
     }
@@ -182,34 +326,117 @@ Otherwise, respond normally to help the user.`;
       case 'google':
         headers['x-goog-api-key'] = this.config.apiKey;
         break;
+      case 'custom':
+        if (this.config.apiKey) {
+          headers['Authorization'] = `Bearer ${this.config.apiKey}`;
+        }
+        break;
     }
 
     return headers;
   }
 
-  private extractContent(data: Record<string, unknown>): string {
+  private extractContent(data: Record<string, unknown>): { content: string; toolCalls: ToolCall[] } {
+    const toolCalls: ToolCall[] = [];
+
     // OpenAI format
     if (data.choices && Array.isArray(data.choices)) {
-      return (data.choices[0] as { message: { content: string } }).message.content;
+      const choice = data.choices[0] as {
+        message: {
+          content?: string;
+          tool_calls?: Array<{
+            id: string;
+            type: 'function';
+            function: { name: string; arguments: string };
+          }>;
+        };
+      };
+
+      if (choice.message.tool_calls) {
+        for (const tc of choice.message.tool_calls) {
+          toolCalls.push({
+            id: tc.id,
+            type: tc.type,
+            function: tc.function,
+          });
+        }
+      }
+
+      return { content: choice.message.content || '', toolCalls };
     }
+
     // Anthropic format
     if (data.content && Array.isArray(data.content)) {
-      return (data.content[0] as { text: string }).text;
+      return { content: (data.content[0] as { text: string }).text, toolCalls };
     }
+
     // Google format
     if (data.candidates && Array.isArray(data.candidates)) {
-      const parts = (data.candidates[0] as { content: { parts: Array<{ text: string }> } }).content.parts;
-      return parts.map((p: { text: string }) => p.text).join('');
+      const parts = (data.candidates[0] as { content: { parts: Array<{ text: string }> } }).content
+        .parts;
+      return { content: parts.map((p: { text: string }) => p.text).join(''), toolCalls };
     }
-    return '';
+
+    return { content: '', toolCalls };
   }
 
-  private extractStreamContent(data: Record<string, unknown>): string {
+  private extractStreamContent(
+    data: Record<string, unknown>,
+    currentToolCall: Partial<ToolCall> | null
+  ): {
+    content: string;
+    toolCall: Partial<ToolCall> | null;
+    completedToolCall: ToolCall | null;
+  } {
     // OpenAI stream format
     if (data.choices && Array.isArray(data.choices)) {
-      const delta = (data.choices[0] as { delta?: { content?: string } }).delta;
-      return delta?.content || '';
+      const choice = data.choices[0] as {
+        delta?: {
+          content?: string;
+          tool_calls?: Array<{
+            id?: string;
+            type?: 'function';
+            function?: { name?: string; arguments?: string };
+          }>;
+        };
+        finish_reason?: string;
+      };
+
+      // Handle tool calls in stream
+      if (choice.delta?.tool_calls) {
+        for (const tc of choice.delta.tool_calls) {
+          if (tc.id) {
+            // New tool call
+            currentToolCall = {
+              id: tc.id,
+              type: tc.type || 'function',
+              function: { name: tc.function?.name || '', arguments: tc.function?.arguments || '' },
+            };
+          } else if (currentToolCall && tc.function?.arguments) {
+            // Append to existing tool call
+            currentToolCall.function!.arguments += tc.function.arguments;
+          }
+        }
+
+        // Check if tool call is complete
+        if (choice.finish_reason === 'tool_calls' && currentToolCall) {
+          return {
+            content: '',
+            toolCall: null,
+            completedToolCall: currentToolCall as ToolCall,
+          };
+        }
+
+        return { content: '', toolCall: currentToolCall, completedToolCall: null };
+      }
+
+      return {
+        content: choice.delta?.content || '',
+        toolCall: null,
+        completedToolCall: null,
+      };
     }
-    return '';
+
+    return { content: '', toolCall: null, completedToolCall: null };
   }
 }

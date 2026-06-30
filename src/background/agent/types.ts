@@ -27,4 +27,5 @@ export interface LoopResult {
   messages: Message[];
   toolResults?: ToolResult[];
   error?: string;
+  conversationId?: string | null;
 }
